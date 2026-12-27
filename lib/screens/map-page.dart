@@ -1,24 +1,28 @@
+import '../data/weather_feed.dart';
 // lib/screens/map-page.dart
 // FloodNav Live Map — Vehicle-aware hazard detection
 
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:flood_nav/widgets/drawer-side.dart';
+import 'package:flood_nav/widgets/responsive_app_shell.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:firebase_database/firebase_database.dart';
 import 'package:http/http.dart' as http;
 import 'package:geolocator/geolocator.dart';
+import '../data/osrm_routes.dart';
+import '../data/route_search.dart';
 
 const kNavy = Color(0xFF0D1D50);
 
 // ----- tuning -----
 const double kHazardRadiusM = 120; // device bubble radius
 const double kHideCircleNearUser =
-60; // don't render device circle on top of user marker
+    60; // don't render device circle on top of user marker
 const double kIgnoreNearStartM = 60; // ignore hits right at the start
 const double kDensifyStepM = 25; // densify route samples
 const Duration kOsrmTimeout = Duration(seconds: 4);
@@ -45,7 +49,7 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
   StreamSubscription<DatabaseEvent>? _sitesSub;
   StreamSubscription<DatabaseEvent>? _weatherSub;
   StreamSubscription<Position>? _posSub;
-  StreamSubscription<DatabaseEvent>? _userProfileSub; // NEW: For vehicle type
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _userProfileSub; // NEW: For vehicle type
 
   _GpsNow? _gps; // station device position
   LatLng? _user; // live user
@@ -53,7 +57,7 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
   // hazards
   final List<_Hazard> _segHaz = []; // soft: /segments RED
   final List<_Hazard> _siteHaz =
-  []; // HARD: /sites critical/danger/red/not passable
+      []; // HARD: /sites critical/danger/red/not passable
   _Hazard? _deviceHazFromWeather; // HARD: station device + floodStatus critical
 
   // drawing centers
@@ -63,8 +67,8 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
   String _deviceFlood = '';
   String? _userVehicleType; // NEW: Store the user's vehicle type
 
-  LatLng _initialCenter = const LatLng(16.0, 120.2);
-  double _initialZoom = 12;
+  final LatLng _initialCenter = const LatLng(16.0, 120.2);
+  final double _initialZoom = 12;
 
   // routing state
   LatLng? _dest;
@@ -72,6 +76,13 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
   double? _routeMeters;
   double? _routeSeconds;
   bool _inDanger = false;
+  RouteSearch? _search;
+  bool _routing = false;
+  bool _locating = false;
+  bool _mapReady = false;
+  bool _stationCentered = false;
+  bool _sensorErrorShown = false;
+  int _hazardRevision = 0;
 
   List<_Hazard> get _hazards => [
     ..._segHaz, // soft
@@ -79,10 +90,15 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
     if (_deviceHazFromWeather != null) _deviceHazFromWeather!, // hard
   ];
 
-  Stream<String?> get _floodStatusStream => _db
-      .ref('latest_weather_data/floodStatus')
-      .onValue
-      .map((e) => e.snapshot.value?.toString());
+  Stream<String?> get _floodStatusStream =>
+      _db.ref(StationPaths.latest).onValue.map((e) {
+        final value = e.snapshot.value;
+        return value is Map
+            ? WeatherReading.fromMap(
+                Map<Object?, Object?>.from(value),
+              ).floodStatus
+            : null;
+      });
 
   @override
   void initState() {
@@ -100,47 +116,58 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
   // NEW: Listener for the user's vehicle type
   void _listenUserProfile() {
     if (_currentUser == null) return;
-    final userProfileRef = _db.ref('users/${_currentUser!.uid}');
-    _userProfileSub = userProfileRef.onValue.listen((e) async {
-      final v = e.snapshot.value;
-      if (v is Map) {
-        final vehicleType = v['vehicleType']?.toString();
-        setState(() {
-          _userVehicleType = vehicleType;
-        });
-        // Re-evaluate the device hazard whenever the vehicle type changes
-        await _recomputeDeviceHazardFromWeather();
-        _updateDangerFlag();
-      }
-    });
+    // Update Profile saves the vehicle type in Firestore.
+    final userProfileRef = FirebaseFirestore.instance.doc(
+      'users/${_currentUser.uid}',
+    );
+    _userProfileSub = userProfileRef.snapshots().listen((snapshot) async {
+      if (!mounted) return;
+      final vehicleType = (snapshot.data()?['vehicleType'] ?? '')
+          .toString()
+          .trim();
+      setState(() {
+        _userVehicleType = vehicleType.isEmpty ? null : vehicleType;
+      });
+      // Re-evaluate the device hazard whenever the vehicle type changes
+      await _recomputeDeviceHazardFromWeather();
+      _updateDangerFlag();
+    }, onError: _onSensorError);
   }
 
   void _listenStationGps() {
     _gpsSub = _db.ref('latest_gps_data').onValue.listen((e) async {
+      if (!mounted) return;
       final v = e.snapshot.value;
       if (v is Map) {
+        final lat = _toD(v['latitude'] ?? v['lat']);
+        final lng = _toD(v['longitude'] ?? v['lng']);
+        if (!_validCoordinate(lat, lng)) return;
         final g = _GpsNow.fromMap(v);
         if (!mounted) return;
         setState(() => _gps = g);
-        if (_user == null) _mapCtl.move(LatLng(g.lat, g.lng), 15);
+        _centerOnStation();
         await _recomputeDeviceHazardFromWeather();
         _updateDangerFlag();
       }
-    });
+    }, onError: _onSensorError);
   }
 
   void _listenSegments() {
     _segSub = _db.ref('segments').onValue.listen((e) {
+      if (!mounted) return;
       final v = e.snapshot.value;
       _segHaz.clear();
       _segCenters.clear();
       if (v is Map) {
         for (final ent in v.entries) {
-          final m = ent.value as Map? ?? {};
+          if (ent.value is! Map) continue;
+          final m = ent.value as Map;
           final st = (m['status'] ?? '').toString().toUpperCase();
           final lat = _toD(m['lat']);
           final lng = _toD(m['lng']);
-          if (lat == null || lng == null) continue;
+          if (lat == null || lng == null || !_validCoordinate(lat, lng)) {
+            continue;
+          }
           if (st == 'RED') {
             final name = (m['name'] ?? '').toString();
             _segCenters.add(LatLng(lat, lng));
@@ -150,41 +177,39 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
       }
       _updateDangerFlag();
       setState(() {});
-    });
+    }, onError: _onSensorError);
   }
 
   void _listenSites() {
     _sitesSub = _db.ref('sites').onValue.listen((e) {
+      if (!mounted) return;
       final v = e.snapshot.value;
       _siteHaz.clear();
       _siteCenters.clear();
 
       void pick(String key, Map m) {
+        final coords = m['coords'] is Map ? m['coords'] as Map : const {};
         final lat = _toD(
-          m['lat'] ?? m['latitude'] ?? m['Lat'] ?? (m['coords']?['lat']),
+          m['lat'] ?? m['latitude'] ?? m['Lat'] ?? coords['lat'],
         );
         final lng = _toD(
-          m['lng'] ??
-              m['lon'] ??
-              m['longitude'] ??
-              m['Lng'] ??
-              (m['coords']?['lng']),
+          m['lng'] ?? m['lon'] ?? m['longitude'] ?? m['Lng'] ?? coords['lng'],
         );
-        if (lat == null || lng == null) return;
+        if (lat == null || lng == null || !_validCoordinate(lat, lng)) return;
         final name = (m['name'] ?? m['siteName'] ?? key).toString();
         final s =
-        (m['floodLevel'] ??
-            m['flood_status'] ??
-            m['status'] ??
-            m['level'] ??
-            '')
-            .toString()
-            .toUpperCase();
+            (m['floodLevel'] ??
+                    m['flood_status'] ??
+                    m['status'] ??
+                    m['level'] ??
+                    '')
+                .toString()
+                .toUpperCase();
         final critical =
             s.contains('CRITICAL') ||
-                s.contains('DANGER') ||
-                s.contains('RED') ||
-                s.contains('NOT PASSABLE');
+            s.contains('DANGER') ||
+            s.contains('RED') ||
+            s.contains('NOT PASSABLE');
         if (critical) {
           _siteCenters.add(LatLng(lat, lng));
           _siteHaz.add(_Hazard(lat: lat, lng: lng, name: name, hard: true));
@@ -200,21 +225,27 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
       }
       _updateDangerFlag();
       setState(() {});
-    });
+    }, onError: _onSensorError);
   }
 
   void _listenWeather() {
-    _weatherSub = _db.ref('latest_weather_data').onValue.listen((e) async {
+    _weatherSub = _db.ref(StationPaths.latest).onValue.listen((e) async {
+      if (!mounted) return;
       final m = e.snapshot.value;
       String status = '';
-      if (m is Map) status = (m['floodStatus'] ?? '').toString();
+      if (m is Map)
+        status = WeatherReading.fromMap(
+          Map<Object?, Object?>.from(m),
+        ).floodStatus;
       setState(() => _deviceFlood = status);
       await _recomputeDeviceHazardFromWeather();
       _updateDangerFlag();
-    });
+    }, onError: _onSensorError);
   }
 
   Future<void> _initLocation() async {
+    if (_locating || !mounted) return;
+    setState(() => _locating = true);
     try {
       final serviceEnabled = await Geolocator.isLocationServiceEnabled();
       if (!serviceEnabled) {
@@ -225,42 +256,56 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
       if (perm == LocationPermission.denied) {
         perm = await Geolocator.requestPermission();
       }
+      if (!mounted) return;
       if (perm == LocationPermission.deniedForever ||
           perm == LocationPermission.denied) {
         _toast('Location permission denied. Using station GPS instead.');
         return;
       }
 
+      await _posSub?.cancel();
+      if (!mounted) return;
       _posSub =
           Geolocator.getPositionStream(
             locationSettings: const LocationSettings(
               accuracy: LocationAccuracy.high,
               distanceFilter: 5,
             ),
-          ).listen((p) {
-            setState(() => _user = LatLng(p.latitude, p.longitude));
-            _updateDangerFlag();
-          });
+          ).listen(
+            (p) {
+              if (!mounted) return;
+              setState(() => _user = LatLng(p.latitude, p.longitude));
+              _updateDangerFlag();
+            },
+            onError: (Object _) => _toast('Location updates are unavailable.'),
+          );
 
       final cur = await Geolocator.getCurrentPosition(
         desiredAccuracy: LocationAccuracy.high,
-      );
+      ).timeout(const Duration(seconds: 12));
+      if (!mounted) return;
       setState(() => _user = LatLng(cur.latitude, cur.longitude));
-      _mapCtl.move(_user!, 15);
+      if (_mapReady) _mapCtl.move(_user!, 15);
       _updateDangerFlag();
     } catch (e) {
       _toast('Location error: $e');
+    } finally {
+      if (mounted) setState(() => _locating = false);
     }
   }
 
   @override
   void dispose() {
+    _search?.cancel();
+    _hazardRevision++;
+    _mapReady = false;
     _gpsSub?.cancel();
     _segSub?.cancel();
     _sitesSub?.cancel();
     _weatherSub?.cancel();
     _posSub?.cancel();
     _userProfileSub?.cancel(); // NEW: Cancel the user profile subscription
+    _mapCtl.dispose();
     super.dispose();
   }
 
@@ -294,6 +339,8 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
 
   // UPDATED: This function now uses the vehicle-aware passability logic
   Future<void> _recomputeDeviceHazardFromWeather() async {
+    if (!mounted) return;
+    final revision = ++_hazardRevision;
     final g = _gps;
     // Condition is now based on vehicle passability, not just a critical status
     final isPassable = _isVehiclePassable(_userVehicleType, _deviceFlood);
@@ -308,8 +355,9 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
     // If NOT passable, create or update the hard hazard
     if (_deviceHazFromWeather == null) {
       final name = await _reverseStreetName(LatLng(g.lat, g.lng));
+      if (!mounted || revision != _hazardRevision) return;
       setState(
-            () => _deviceHazFromWeather = _Hazard(
+        () => _deviceHazFromWeather = _Hazard(
           lat: g.lat,
           lng: g.lng,
           name: name,
@@ -318,7 +366,7 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
       );
     } else {
       setState(
-            () => _deviceHazFromWeather = _Hazard(
+        () => _deviceHazFromWeather = _Hazard(
           lat: g.lat,
           lng: g.lng,
           name: _deviceHazFromWeather!.name,
@@ -327,7 +375,6 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
       );
     }
   }
-
 
   Future<String> _reverseStreetName(LatLng p) async {
     try {
@@ -341,13 +388,13 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
         final j = jsonDecode(res.body) as Map<String, dynamic>;
         final addr = (j['address'] as Map?) ?? {};
         final road =
-        (addr['road'] ??
-            addr['pedestrian'] ??
-            addr['footway'] ??
-            addr['path'] ??
-            j['name'] ??
-            '')
-            .toString();
+            (addr['road'] ??
+                    addr['pedestrian'] ??
+                    addr['footway'] ??
+                    addr['path'] ??
+                    j['name'] ??
+                    '')
+                .toString();
         return road.isEmpty ? 'Unnamed road' : road;
       }
     } catch (_) {}
@@ -362,6 +409,7 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
   }
 
   Future<void> _onReroutePressed() async {
+    if (_routing) return;
     if (_dest == null) {
       _toast('Set a destination first.');
       return;
@@ -371,84 +419,125 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
   }
 
   Future<void> _computeRoute() async {
+    _search?.cancel();
+    _search = null;
+    if (!mounted) return;
     final user = _user;
     final station = _gps != null ? LatLng(_gps!.lat, _gps!.lng) : null;
-    if (user == null && station == null) return;
+    if (user == null && station == null) {
+      setState(() => _routing = false);
+      _toast('Find your location before requesting a route.');
+      return;
+    }
     final origin = user ?? station!;
     final dest = _dest;
     if (dest == null) return;
+    final search = RouteSearch();
+    _search = search;
+    setState(() {
+      _routing = true;
+      _route = [];
+      _routeMeters = null;
+      _routeSeconds = null;
+    });
+    try {
+      // keep all hard hazards + soft that lie roughly in corridor
+      final haz = _corridorKeepHard(origin, dest, _hazards, 600);
 
-    // keep all hard hazards + soft that lie roughly in corridor
-    final haz = _corridorKeepHard(origin, dest, _hazards, 600);
-
-    // 1) try direct alternatives and pick a SAFE one
-    final directAlts = await _fetchOsrm(origin, dest);
-    final directCands = _scoreRoutes(directAlts, haz);
-    final safeFirst = _pickBest(
-      directCands,
-    ); // returns null if best has hard hits
-    if (safeFirst != null) {
-      _applyRoute(origin, safeFirst);
-      _toast('Safe route set.');
-      return;
-    }
-
-    // 2) find the FIRST blocking hard device on the fastest alt, and route via a small waypoint around it
-    final fastest = _fastestAny(directCands);
-    final blocker = fastest == null
-        ? null
-        : _firstBlockingHardOnRoute(fastest, haz);
-    if (blocker != null) {
-      final detour = await _bestDetourAroundHazard(origin, dest, blocker, haz);
-      if (detour != null) {
-        _applyRoute(origin, detour);
-        _toast('Safe detour applied.');
+      // 1) try direct alternatives and pick a SAFE one
+      final directAlts = await _fetchOsrm(origin, dest, search);
+      final directCands = await _scoreRoutes(directAlts, haz, search);
+      if (directCands.isEmpty) {
+        _toast('No road route was found. Try another destination.');
         return;
       }
-    }
+      final safeFirst = _pickBest(
+        directCands,
+      ); // returns null if best has hard hits
+      if (safeFirst != null) {
+        _applyRoute(safeFirst);
+        _toast('Safe route set.');
+        return;
+      }
 
-    // 3) generic side detours (fallback)
-    _RouteCandidate? best = await _bestDetour(
-      origin,
-      dest,
-      haz,
-      kDetourRadii,
-      kDetourAngles,
-    );
-    best = _better(
-      best,
-      await _bestDetour(origin, dest, haz, kDetourRadii2, kDetourAngles2),
-    );
+      // 2) find the FIRST blocking hard device on the fastest alt, and route via a small waypoint around it
+      final fastest = _fastestAny(directCands);
+      final blocker = fastest == null
+          ? null
+          : await _firstBlockingHardOnRoute(fastest, haz, search);
+      if (blocker != null) {
+        final detour = await _bestDetourAroundHazard(
+          origin,
+          dest,
+          blocker,
+          haz,
+          search,
+        );
+        if (detour != null) {
+          _applyRoute(detour);
+          _toast('Safe detour applied.');
+          return;
+        }
+      }
 
-    if (best != null && best.hardHits == 0) {
-      _applyRoute(origin, best);
-      _toast('Detour set.');
-      return;
-    }
-
-    // 4) nothing safe; keep fastest + warn
-    if (fastest != null) {
-      _applyRoute(origin, fastest);
-      _toast(
-        'All routes cross a flooded device. Showing fastest; use caution.',
+      // 3) generic side detours (fallback)
+      _RouteCandidate? best = await _bestDetour(
+        origin,
+        dest,
+        haz,
+        kDetourRadii,
+        kDetourAngles,
+        search,
       );
+      best = _better(
+        best,
+        await _bestDetour(
+          origin,
+          dest,
+          haz,
+          kDetourRadii2,
+          kDetourAngles2,
+          search,
+        ),
+      );
+
+      if (best != null && best.hardHits == 0) {
+        _applyRoute(best);
+        _toast('Detour set.');
+        return;
+      }
+
+      // 4) nothing safe; keep fastest + warn
+      if (fastest != null) {
+        _applyRoute(fastest);
+        _toast(
+          'All routes cross a flooded device. Showing fastest; use caution.',
+        );
+      }
+    } on RouteSearchCancelled {
+      // A newer destination, Clear, or leaving this screen cancelled the work.
+    } on TimeoutException {
+      if (mounted && identical(_search, search)) {
+        _toast('Route search took too long. Please try again.');
+      }
+    } catch (_) {
+      if (mounted && identical(_search, search)) {
+        _toast('Unable to calculate a route. Check your connection and retry.');
+      }
+    } finally {
+      search.cancel();
+      if (mounted && identical(_search, search)) {
+        _search = null;
+        setState(() => _routing = false);
+      }
     }
   }
 
-  void _applyRoute(LatLng origin, _RouteCandidate cand) {
-    // anchor the polyline at the user/station
-    List<LatLng> pts = _trimStartUnsafe(cand.points, _hazards);
-    final dStart = pts.isEmpty
-        ? 0
-        : Distance().as(LengthUnit.Meter, origin, pts.first);
-    if (pts.isEmpty || dStart > 2) {
-      pts = [origin, ...pts];
-    } else {
-      pts[0] = origin;
-    }
-
+  void _applyRoute(_RouteCandidate cand) {
+    if (!mounted) return;
+    // Keep snapped road endpoints and every bend; never draw an off-road anchor.
     setState(() {
-      _route = pts;
+      _route = List.of(cand.points);
       _routeMeters = cand.meters;
       _routeSeconds = cand.seconds;
     });
@@ -462,11 +551,20 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
     return cands.first;
   }
 
-  _Hazard? _firstBlockingHardOnRoute(_RouteCandidate r, List<_Hazard> haz) {
+  Future<_Hazard?> _firstBlockingHardOnRoute(
+    _RouteCandidate r,
+    List<_Hazard> haz,
+    RouteSearch search,
+  ) async {
     final calc = Distance();
-    for (final h in haz.where((h) => h.hard)) {
-      for (final p in r.points) {
-        if (calc.as(LengthUnit.Meter, p, LatLng(h.lat, h.lng)) < kHazardRadiusM) {
+    final hard = haz.where((h) => h.hard).toList();
+    if (hard.isEmpty) return null;
+    var processed = 0;
+    for (final p in _densify(r.points, kDensifyStepM)) {
+      if (++processed % 128 == 0) await search.yieldToUi();
+      for (final h in hard) {
+        if (calc.as(LengthUnit.Meter, p, LatLng(h.lat, h.lng)) <
+            kHazardRadiusM) {
           return h;
         }
       }
@@ -475,11 +573,12 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
   }
 
   Future<_RouteCandidate?> _bestDetourAroundHazard(
-      LatLng a,
-      LatLng b,
-      _Hazard h,
-      List<_Hazard> haz,
-      ) async {
+    LatLng a,
+    LatLng b,
+    _Hazard h,
+    List<_Hazard> haz,
+    RouteSearch search,
+  ) async {
     final calc = Distance();
     final radius = kHazardRadiusM + 120; // step just outside bubble
     final bearings = List<double>.generate(8, (i) => i * 45.0); // 0..315°
@@ -489,24 +588,12 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
     for (final deg in bearings) {
       final via = calc.offset(LatLng(h.lat, h.lng), radius, deg);
 
-      // leg A->via
-      final alts1 = await _fetchOsrm(a, via);
-      final cand1 = _pickBest(_scoreRoutes(alts1, haz)); // safe leg only
-      if (cand1 == null) continue;
-
-      // leg via->B
-      final alts2 = await _fetchOsrm(via, b);
-      final cand2 = _pickBest(_scoreRoutes(alts2, haz)); // safe leg only
-      if (cand2 == null) continue;
-
-      final cand = _RouteCandidate(
-        points: [...cand1.points, ...cand2.points],
-        meters: cand1.meters + cand2.meters,
-        seconds: cand1.seconds + cand2.seconds,
-        hits: cand1.hits + cand2.hits,
-        hardHits: 0,
-      );
+      // One request snaps the waypoint consistently and preserves road continuity.
+      search.check();
+      final cand = await _bestDirect(a, b, haz, search, via: via);
+      if (cand == null) continue;
       if (best == null || cand.seconds < best.seconds) best = cand;
+      if (cand.hits == 0) return cand;
     }
     return best;
   }
@@ -514,26 +601,33 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
   // ---------- existing generic detour & scoring ----------
 
   Future<_RouteCandidate?> _bestDirect(
-      LatLng a,
-      LatLng b,
-      List<_Hazard> haz,
-      ) async {
+    LatLng a,
+    LatLng b,
+    List<_Hazard> haz,
+    RouteSearch search, {
+    LatLng? via,
+  }) async {
     try {
-      final list = await _fetchOsrm(a, b);
+      final list = await _fetchOsrm(a, b, search, via: via);
       if (list.isEmpty) return null;
-      return _pickBest(_scoreRoutes(list, haz));
+      return _pickBest(await _scoreRoutes(list, haz, search));
+    } on RouteSearchCancelled {
+      rethrow;
+    } on TimeoutException {
+      rethrow;
     } catch (_) {
       return null;
     }
   }
 
   Future<_RouteCandidate?> _bestDetour(
-      LatLng a,
-      LatLng b,
-      List<_Hazard> haz,
-      List<double> radii,
-      List<double> angles,
-      ) async {
+    LatLng a,
+    LatLng b,
+    List<_Hazard> haz,
+    List<double> radii,
+    List<double> angles,
+    RouteSearch search,
+  ) async {
     final calc = Distance();
     final br = _bearing(a, b);
     _RouteCandidate? best;
@@ -542,19 +636,9 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
         final via = calc.offset(a, r, br + d);
         if (_nearAnyHard(via, haz)) continue;
 
-        final leg1 = await _bestDirect(a, via, haz);
-        if (leg1 == null || leg1.hardHits > 0) continue;
-
-        final leg2 = await _bestDirect(via, b, haz);
-        if (leg2 == null || leg2.hardHits > 0) continue;
-
-        final cand = _RouteCandidate(
-          points: [...leg1.points, ...leg2.points],
-          meters: leg1.meters + leg2.meters,
-          seconds: leg1.seconds + leg2.seconds,
-          hits: leg1.hits + leg2.hits,
-          hardHits: leg1.hardHits + leg2.hardHits,
-        );
+        search.check();
+        final cand = await _bestDirect(a, b, haz, search, via: via);
+        if (cand == null) continue;
         if (best == null || _isBetter(cand, best)) best = cand;
         if (cand.hardHits == 0 && cand.hits == 0) return cand; // perfect
       }
@@ -562,67 +646,76 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
     return best;
   }
 
-  Future<List<List<LatLng>>> _fetchOsrm(LatLng a, LatLng b) async {
-    final uri = Uri.parse(
-      'https://router.project-osrm.org/route/v1/driving'
-          '/${a.longitude},${a.latitude};${b.longitude},${b.latitude}'
-          '?overview=simplified&geometries=geojson&alternatives=3&steps=false',
-    );
-    final res = await http.get(uri).timeout(kOsrmTimeout);
-    if (res.statusCode != 200) return const [];
-    final j = jsonDecode(res.body) as Map<String, dynamic>;
-    final routes = (j['routes'] as List).cast<Map<String, dynamic>>();
-    final out = <List<LatLng>>[];
-    for (final r in routes) {
-      final coords = (r['geometry']['coordinates'] as List);
-      final pts = <LatLng>[];
-      for (final p in coords) {
-        pts.add(LatLng((p[1] as num).toDouble(), (p[0] as num).toDouble()));
-      }
-      out.add(pts);
-    }
-    return out;
-  }
+  Future<List<List<LatLng>>> _fetchOsrm(
+    LatLng a,
+    LatLng b,
+    RouteSearch search, {
+    LatLng? via,
+  }) => search.request(
+    (timeout) => fetchRoadRoutes(
+      a,
+      b,
+      via: via,
+      timeout: timeout,
+      client: search.client,
+      checkActive: search.check,
+    ),
+  );
 
-  List<_RouteCandidate> _scoreRoutes(
-      List<List<LatLng>> routes,
-      List<_Hazard> haz,
-      ) {
+  Future<List<_RouteCandidate>> _scoreRoutes(
+    List<List<LatLng>> routes,
+    List<_Hazard> haz,
+    RouteSearch search,
+  ) async {
     final calc = Distance();
     final out = <_RouteCandidate>[];
 
     for (final raw in routes) {
-      final pts = _densify(raw, kDensifyStepM);
-      if (pts.length < 2) continue;
+      search.check();
+      if (raw.length < 2) continue;
+      final pts = haz.isEmpty ? raw : _densify(raw, kDensifyStepM);
 
       int soft = 0, hard = 0;
       double acc = 0.0, meters = 0.0, seconds = 0.0;
 
       // simple speed model for ETA
       const double assumedKph = 30;
-      for (int i = 1; i < pts.length; i++) {
-        final seg = calc.as(LengthUnit.Meter, pts[i - 1], pts[i]);
+      LatLng? previous;
+      var processed = 0;
+      for (final point in pts) {
+        if (++processed % 128 == 0) await search.yieldToUi();
+        if (previous == null) {
+          previous = point;
+          continue;
+        }
+        final seg = calc.as(LengthUnit.Meter, previous, point);
+        previous = point;
         acc += seg;
         meters += seg;
         seconds += (seg / 1000.0) / (assumedKph / 60.0) * 60.0;
         if (acc < kIgnoreNearStartM) continue;
 
+        bool softHit = false;
         for (final h in haz) {
-          final d = calc.as(LengthUnit.Meter, pts[i], LatLng(h.lat, h.lng));
+          final d = calc.as(LengthUnit.Meter, point, LatLng(h.lat, h.lng));
           if (d < kHazardRadiusM) {
             if (h.hard) {
               hard++;
+              softHit = false;
+              break;
             } else {
-              soft++;
+              softHit = true;
             }
-            break;
           }
         }
+        if (softHit) soft++;
       }
 
       out.add(
         _RouteCandidate(
-          points: pts,
+          points: List.of(
+            raw,
+          ), // Dense samples are for hazard checks, not drawing.
           meters: meters,
           seconds: seconds,
           hits: soft,
@@ -635,11 +728,11 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
 
   // keep hard hazards always; soft within corridor
   List<_Hazard> _corridorKeepHard(
-      LatLng a,
-      LatLng b,
-      List<_Hazard> list,
-      double corridorM,
-      ) {
+    LatLng a,
+    LatLng b,
+    List<_Hazard> list,
+    double corridorM,
+  ) {
     if (list.isEmpty) return const [];
     final calc = Distance();
     final samples = <LatLng>[];
@@ -665,29 +758,25 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
     return list.where((h) => h.hard || near(h)).toList();
   }
 
-  static List<LatLng> _densify(List<LatLng> pts, double stepM) {
-    if (pts.length < 2) return pts;
+  static Iterable<LatLng> _densify(List<LatLng> pts, double stepM) sync* {
+    if (pts.isEmpty) return;
     final calc = Distance();
-    final out = <LatLng>[];
     for (int i = 1; i < pts.length; i++) {
       final a = pts[i - 1], b = pts[i];
-      out.add(a);
+      yield a;
       final dist = calc.as(LengthUnit.Meter, a, b);
       if (dist > stepM) {
         final steps = (dist / stepM).floor();
         for (int s = 1; s <= steps; s++) {
           final t = s / (steps + 1);
-          out.add(
-            LatLng(
-              a.latitude + (b.latitude - a.latitude) * t,
-              a.longitude + (b.longitude - a.longitude) * t,
-            ),
+          yield LatLng(
+            a.latitude + (b.latitude - a.latitude) * t,
+            a.longitude + (b.longitude - a.longitude) * t,
           );
         }
       }
     }
-    out.add(pts.last);
-    return out;
+    yield pts.last;
   }
 
   _RouteCandidate? _pickBest(List<_RouteCandidate> list) {
@@ -712,14 +801,6 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
     return _isBetter(a, b) ? a : b;
   }
 
-  List<LatLng> _trimStartUnsafe(List<LatLng> pts, List<_Hazard> haz) {
-    if (pts.length < 2) return pts;
-    int i = 0;
-    while (i < pts.length && _nearAnyHard(pts[i], haz)) i++;
-    if (i == 0 || i >= pts.length - 1) return pts;
-    return [pts[i - 1], ...pts.sublist(i)];
-  }
-
   bool _nearAnyHard(LatLng p, List<_Hazard> haz) {
     final calc = Distance();
     for (final h in haz) {
@@ -732,6 +813,7 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
   }
 
   void _updateDangerFlag() {
+    if (!mounted) return;
     final u = _user;
     if (u == null) return;
     final calc = Distance();
@@ -751,15 +833,15 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
   }
 
   double _bearing(LatLng a, LatLng b) {
-    double _deg2rad(double d) => d * (math.pi / 180.0);
-    double _rad2deg(double r) => r * (180.0 / math.pi);
-    final dLon = _deg2rad(b.longitude - a.longitude);
-    final lat1 = _deg2rad(a.latitude), lat2 = _deg2rad(b.latitude);
+    double deg2rad(double d) => d * (math.pi / 180.0);
+    double rad2deg(double r) => r * (180.0 / math.pi);
+    final dLon = deg2rad(b.longitude - a.longitude);
+    final lat1 = deg2rad(a.latitude), lat2 = deg2rad(b.latitude);
     final y = math.sin(dLon) * math.cos(lat2);
     final x =
         math.cos(lat1) * math.sin(lat2) -
-            math.sin(lat1) * math.cos(lat2) * math.cos(dLon);
-    var brng = _rad2deg(math.atan2(y, x));
+        math.sin(lat1) * math.cos(lat2) * math.cos(dLon);
+    var brng = rad2deg(math.atan2(y, x));
     if (brng < 0) brng += 360.0;
     return brng;
   }
@@ -834,20 +916,20 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
     // device circles, never around the user
     final u = _user;
     final showCenters =
-    [
-      ..._segCenters,
-      ..._siteCenters,
-      if (_deviceHazFromWeather != null)
-        LatLng(_deviceHazFromWeather!.lat, _deviceHazFromWeather!.lng),
-    ].where((c) {
-      if (u == null) return true;
-      final d = Distance().as(LengthUnit.Meter, c, u);
-      return d > (kHazardRadiusM + kHideCircleNearUser);
-    }).toList();
+        [
+          ..._segCenters,
+          ..._siteCenters,
+          if (_deviceHazFromWeather != null)
+            LatLng(_deviceHazFromWeather!.lat, _deviceHazFromWeather!.lng),
+        ].where((c) {
+          if (u == null) return true;
+          final d = Distance().as(LengthUnit.Meter, c, u);
+          return d > (kHazardRadiusM + kHideCircleNearUser);
+        }).toList();
 
     final circles = <CircleMarker>[
       ...showCenters.map(
-            (c) => CircleMarker(
+        (c) => CircleMarker(
           point: c,
           useRadiusInMeter: true,
           radius: kHazardRadiusM,
@@ -862,18 +944,22 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
 
     return MediaQuery(
       data: mq.copyWith(textScaler: const TextScaler.linear(0.85)),
-      child: Scaffold(
-        appBar: AppBar(
-          title: const Text('Live Map', style: TextStyle(color: Colors.white)),
-          backgroundColor: kNavy,
-          iconTheme: const IconThemeData(color: Colors.white),
-        ),
-        drawer: const FloodNavDrawer(),
+      child: ResponsiveAppShell(
+        title: 'Live map',
+        subtitle: 'Flood-aware navigation and live road conditions',
+        currentRoute: '/map',
+        fullBleed: true,
         body: Stack(
           children: [
             FlutterMap(
               mapController: _mapCtl,
               options: MapOptions(
+                onMapReady: () {
+                  _mapReady = true;
+                  WidgetsBinding.instance.addPostFrameCallback(
+                    (_) => _centerOnStation(),
+                  );
+                },
                 initialCenter: _initialCenter,
                 initialZoom: _initialZoom,
                 interactionOptions: const InteractionOptions(
@@ -892,6 +978,9 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
                 CircleLayer(circles: circles),
                 MarkerLayer(markers: markers),
                 PolylineLayer(
+                  // Subpixel simplification keeps road bends without painting
+                  // every invisible vertex of long routes on each frame.
+                  simplificationTolerance: 0.3,
                   polylines: [
                     if (_route.isNotEmpty)
                       Polyline(
@@ -939,79 +1028,92 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
               right: 180, // Always leave space for the FABs
               bottom: 110, // Always leave space for the FABs
               child: _InfoCard(
+                // Show progress instead of appearing frozen during detour search.
                 child: _dest == null
                     ? Row(
-                  children: const [
-                    Icon(Icons.info_outline, color: Colors.black45),
-                    SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        'Set a destination to compute a route.',
-                      ),
-                    ),
-                  ],
-                )
+                        children: const [
+                          Icon(Icons.info_outline, color: Colors.black45),
+                          SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Set a destination to compute a route.',
+                            ),
+                          ),
+                        ],
+                      )
                     : Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Icon(Icons.alt_route, color: kNavy),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (_routing) ...[
+                            const LinearProgressIndicator(minHeight: 3),
+                            const SizedBox(height: 8),
+                            const Text(
+                              'Finding a road route…',
+                              style: TextStyle(fontSize: 12),
+                            ),
+                            const SizedBox(height: 8),
+                          ],
+                          Row(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              const Text(
-                                'Route to destination',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontWeight: FontWeight.w700,
+                              const Icon(Icons.alt_route, color: kNavy),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    const Text(
+                                      'Route to destination',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                    if (_routeMeters != null)
+                                      Text(
+                                        _fmt(_routeMeters!, _routeSeconds),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 10,
+                                          color: Colors.black54,
+                                        ),
+                                      ),
+                                  ],
                                 ),
                               ),
-                              if (_routeMeters != null)
-                                Text(
-                                  _fmt(_routeMeters!, _routeSeconds),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 10,
-                                    color: Colors.black54,
-                                  ),
-                                ),
                             ],
                           ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      children: [
-                        _ActionChip(
-                          icon: Icons.refresh,
-                          label: 'Recompute',
-                          onTap: _onReroutePressed,
-                        ),
-                        _ActionChip(
-                          icon: Icons.close,
-                          label: 'Clear',
-                          onTap: () {
-                            setState(() {
-                              _dest = null;
-                              _route.clear();
-                              _routeMeters = null;
-                              _routeSeconds = null;
-                            });
-                          },
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            children: [
+                              _ActionChip(
+                                icon: Icons.refresh,
+                                label: 'Recompute',
+                                onTap: _onReroutePressed,
+                              ),
+                              _ActionChip(
+                                icon: Icons.close,
+                                label: 'Clear',
+                                onTap: () {
+                                  _search?.cancel();
+                                  _search = null;
+                                  setState(() {
+                                    _routing = false;
+                                    _dest = null;
+                                    _route.clear();
+                                    _routeMeters = null;
+                                    _routeSeconds = null;
+                                  });
+                                },
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
               ),
             ),
 
@@ -1023,7 +1125,7 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
                 child: FloatingActionButton.small(
                   heroTag: 'reroute_fab',
                   backgroundColor: kNavy,
-                  onPressed: _onReroutePressed,
+                  onPressed: _routing ? null : _onReroutePressed,
                   tooltip: 'Reroute',
                   child: const Icon(Icons.refresh, color: Colors.white),
                 ),
@@ -1034,21 +1136,27 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
         // Center-on-me FAB (unique tag)
         floatingActionButton: FloatingActionButton.extended(
           heroTag: 'center_fab',
-          onPressed: () async {
-            // If we already have the user's location, just center on it.
-            // Otherwise, trigger the function to request permission and get it.
-            if (_user != null) {
-              _mapCtl.move(_user!, 16);
-            } else {
-              await _initLocation();
-            }
-          },
+          onPressed: _locating
+              ? null
+              : () async {
+                  // If we already have the user's location, just center on it.
+                  // Otherwise, trigger the function to request permission and get it.
+                  if (_user != null) {
+                    if (_mapReady) _mapCtl.move(_user!, 16);
+                  } else {
+                    await _initLocation();
+                  }
+                },
           icon: Icon(
             _user == null ? Icons.my_location : Icons.center_focus_strong,
             color: Colors.white,
           ),
           label: Text(
-            _user == null ? 'Find my location' : 'Center on me',
+            _locating
+                ? 'Finding location…'
+                : _user == null
+                ? 'Find my location'
+                : 'Center on me',
             style: const TextStyle(fontSize: 12, color: Colors.white),
           ),
           backgroundColor: kNavy,
@@ -1099,8 +1207,37 @@ class _MapPageFlutterMapState extends State<MapPageFlutterMap> {
     return names.toList();
   }
 
-  void _toast(String msg) =>
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  bool _validCoordinate(double? lat, double? lng) =>
+      lat != null &&
+      lng != null &&
+      lat.isFinite &&
+      lng.isFinite &&
+      lat.abs() <= 90 &&
+      lng.abs() <= 180;
+
+  void _onSensorError(Object error) {
+    if (!mounted || _sensorErrorShown) return;
+    _sensorErrorShown = true;
+    _toast('Some map data could not be loaded. Check your connection.');
+  }
+
+  void _centerOnStation() {
+    final gps = _gps;
+    if (!mounted ||
+        !_mapReady ||
+        _stationCentered ||
+        _user != null ||
+        gps == null) {
+      return;
+    }
+    _stationCentered = true;
+    _mapCtl.move(LatLng(gps.lat, gps.lng), 15);
+  }
 }
 
 // UI atoms
@@ -1222,7 +1359,8 @@ class _RoadStatusPill extends StatelessWidget {
       label = 'USE CAUTION';
       color = Colors.orange;
       icon = Icons.warning_amber_rounded;
-    } else if (fs.contains('SAFE') ||
+    } else if (fs == 'NO FLOOD' ||
+        fs.contains('SAFE') ||
         fs.contains('OPEN') ||
         fs.contains('GREEN') ||
         fs.contains('NORMAL')) {
@@ -1280,8 +1418,8 @@ class _GpsNow {
       ts = DateTime.tryParse(norm);
     }
     return _GpsNow(
-      lat: toD2(data['lat']),
-      lng: toD2(data['lng']),
+      lat: toD2(data['latitude'] ?? data['lat']),
+      lng: toD2(data['longitude'] ?? data['lng']),
       alt: (data['alt_m'] == null) ? null : toD2(data['alt_m']),
       sats: data['satellites'] is int
           ? data['satellites'] as int

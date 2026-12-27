@@ -2,8 +2,7 @@
 //
 // FloodNav — About page (fixed build-number name)
 
-import 'package:flood_nav/auths/verify-email.dart';
-import 'package:flood_nav/widgets/drawer-side.dart';
+import 'package:flood_nav/widgets/responsive_app_shell.dart';
 import 'package:flutter/material.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -40,18 +39,13 @@ class _AboutsPageState extends State<AboutsPage> {
       data: MediaQuery.of(
         context,
       ).copyWith(textScaler: const TextScaler.linear(0.94)),
-      child: Scaffold(
-        appBar: AppBar(
-          title: const Text(
-            'About FloodNav',
-            style: TextStyle(color: Colors.white),
-          ),
-          backgroundColor: kNavy,
-          iconTheme: IconThemeData(color: Colors.white),
-        ),
-        drawer: FloodNavDrawer(),
-        body: ListView(
-          padding: const EdgeInsets.fromLTRB(12, 12, 12, 24),
+      child: ResponsiveAppShell(
+        title: 'About AGOOWATCH',
+        subtitle: 'Platform information, services, and acknowledgements',
+        currentRoute: '/about',
+        maxContentWidth: 920,
+        body: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             _HeaderCard(version: _version, buildNumber: _buildNumber),
             const SizedBox(height: 12),
@@ -248,7 +242,7 @@ class _LinkTile extends StatelessWidget {
         final uri = Uri.parse(url);
         if (await canLaunchUrl(uri)) {
           await launchUrl(uri, mode: LaunchMode.externalApplication);
-        } else {
+        } else if (context.mounted) {
           ScaffoldMessenger.of(
             context,
           ).showSnackBar(SnackBar(content: Text('Could not open $title')));

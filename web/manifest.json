@@ -1,11 +1,11 @@
 {
-    "name": "flood_nav",
-    "short_name": "flood_nav",
+    "name": "AgooWatch",
+    "short_name": "AgooWatch",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
+    "background_color": "#F3F6FA",
+    "theme_color": "#102746",
+    "description": "Community weather and flood monitoring.",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [

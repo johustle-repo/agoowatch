@@ -1,0 +1,94 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "access": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid",
+        ".write": false
+      }
+    },
+    "latest_weather_data": {
+      ".read": "auth != null && auth.token.email_verified == true && (!root.child('access').child(auth.uid).exists() || root.child('access').child(auth.uid).child('status').val() == 'active')",
+      ".write": "auth != null && auth.token.sensor == true"
+    },
+    "weather-data-history": {
+      ".read": "auth != null && auth.token.email_verified == true && (!root.child('access').child(auth.uid).exists() || root.child('access').child(auth.uid).child('status').val() == 'active')",
+      ".write": "auth != null && auth.token.sensor == true"
+    },
+    "latest_gps_data": {
+      ".read": "auth != null && auth.token.email_verified == true && (!root.child('access').child(auth.uid).exists() || root.child('access').child(auth.uid).child('status').val() == 'active')",
+      ".write": "auth != null && auth.token.sensor == true"
+    },
+    "segments": {
+      ".read": "auth != null && auth.token.email_verified == true && (!root.child('access').child(auth.uid).exists() || root.child('access').child(auth.uid).child('status').val() == 'active')",
+      ".write": false
+    },
+    "sites": {
+      ".read": "auth != null && auth.token.email_verified == true && (!root.child('access').child(auth.uid).exists() || root.child('access').child(auth.uid).child('status').val() == 'active')",
+      ".write": false
+    },
+    "users": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid",
+        ".write": false
+      }
+    },
+    "reports": {
+      ".read": "auth != null && auth.token.email_verified == true && (!root.child('access').child(auth.uid).exists() || root.child('access').child(auth.uid).child('status').val() == 'active')",
+      ".indexOn": [
+        "ts"
+      ],
+      "$id": {
+        ".write": "auth != null && auth.token.email_verified == true && (!root.child('access').child(auth.uid).exists() || root.child('access').child(auth.uid).child('status').val() == 'active') && !data.exists() && newData.exists() && newData.child('uid').val() == auth.uid",
+        ".validate": "newData.hasChildren(['id','uid','status','note','lat','lng','road','ts','imageUrl']) && newData.child('id').val() == $id",
+        "id": {
+          ".validate": "newData.isString()"
+        },
+        "uid": {
+          ".validate": "newData.isString()"
+        },
+        "status": {
+          ".validate": "newData.val() == 'PASSABLE' || newData.val() == 'CAUTION' || newData.val() == 'NOTPASSABLE'"
+        },
+        "note": {
+          ".validate": "newData.isString() && newData.val().length <= 2000"
+        },
+        "lat": {
+          ".validate": "newData.isNumber() && newData.val() >= -90 && newData.val() <= 90"
+        },
+        "lng": {
+          ".validate": "newData.isNumber() && newData.val() >= -180 && newData.val() <= 180"
+        },
+        "road": {
+          ".validate": "newData.isString() && newData.val().length <= 500"
+        },
+        "ts": {
+          ".validate": "newData.isNumber() && newData.val() <= now + 60000 && newData.val() >= now - 86400000"
+        },
+        "imageUrl": {
+          ".validate": "newData.isString() && newData.val().length <= 2048"
+        },
+        "$other": {
+          ".validate": false
+        }
+      }
+    },
+    "devices": {
+      "$deviceId": {
+        "latest": {
+          ".read": "auth != null && auth.token.email_verified == true && (!root.child('access').child(auth.uid).exists() || root.child('access').child(auth.uid).child('status').val() == 'active')",
+          ".write": "auth != null && auth.token.sensor == true"
+        },
+        "history": {
+          ".read": "auth != null && auth.token.email_verified == true && (!root.child('access').child(auth.uid).exists() || root.child('access').child(auth.uid).child('status').val() == 'active')",
+          ".write": "auth != null && auth.token.sensor == true"
+        }
+      }
+    },
+    "gps-data-history": {
+      ".read": "auth != null && auth.token.email_verified == true && (!root.child('access').child(auth.uid).exists() || root.child('access').child(auth.uid).child('status').val() == 'active')",
+      ".write": "auth != null && auth.token.sensor == true"
+    }
+  }
+}

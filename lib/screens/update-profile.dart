@@ -48,7 +48,9 @@ class _UpdateProfilePageState extends State<UpdateProfilePage> {
     super.initState();
     _currentUser = FirebaseAuth.instance.currentUser;
 
-    _nameController = TextEditingController(text: _currentUser?.displayName ?? '');
+    _nameController = TextEditingController(
+      text: _currentUser?.displayName ?? '',
+    );
     _birthdayController = TextEditingController(text: '');
     _addressController = TextEditingController(text: '');
 
@@ -65,13 +67,16 @@ class _UpdateProfilePageState extends State<UpdateProfilePage> {
     if (u == null) return;
 
     try {
-      final doc =
-      await FirebaseFirestore.instance.collection('users').doc(u.uid).get();
+      final doc = await FirebaseFirestore.instance
+          .collection('users')
+          .doc(u.uid)
+          .get();
       final data = doc.data() ?? {};
 
       // name: prefer Firestore displayName, fall back to Auth
-      final name =
-      (data['displayName'] ?? u.displayName ?? '').toString().trim();
+      final name = (data['displayName'] ?? u.displayName ?? '')
+          .toString()
+          .trim();
 
       // birthday may be string or Timestamp
       String bdayStr = '';
@@ -111,8 +116,7 @@ class _UpdateProfilePageState extends State<UpdateProfilePage> {
 
   // ----- ENABLE/DISABLE SAVE BUTTON -----
   void _updateCanSave() {
-    final isNameChanged =
-        _nameController.text.trim() != _initialName.trim();
+    final isNameChanged = _nameController.text.trim() != _initialName.trim();
     final isBirthdayChanged =
         _birthdayController.text.trim() != _initialBirthday.trim();
     final isAddressChanged =
@@ -120,7 +124,8 @@ class _UpdateProfilePageState extends State<UpdateProfilePage> {
     final isVehicleChanged = _selectedVehicleType != _initialVehicleType;
 
     setState(() {
-      _canSave = (_nameController.text.trim().isNotEmpty && isNameChanged) ||
+      _canSave =
+          (_nameController.text.trim().isNotEmpty && isNameChanged) ||
           isBirthdayChanged ||
           isAddressChanged ||
           isVehicleChanged;
@@ -129,7 +134,8 @@ class _UpdateProfilePageState extends State<UpdateProfilePage> {
 
   // ----- PICK DATE -----
   Future<void> _selectDate(BuildContext context) async {
-    DateTime start = DateTime.tryParse(_birthdayController.text) ?? DateTime(2000, 1, 1);
+    DateTime start =
+        DateTime.tryParse(_birthdayController.text) ?? DateTime(2000, 1, 1);
     start = start.isAfter(DateTime.now()) ? DateTime.now() : start;
 
     final DateTime? picked = await showDatePicker(
@@ -162,7 +168,9 @@ class _UpdateProfilePageState extends State<UpdateProfilePage> {
     final u = _currentUser;
     if (u == null) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('You must be signed in to update your profile.')),
+        const SnackBar(
+          content: Text('You must be signed in to update your profile.'),
+        ),
       );
       return;
     }
@@ -177,10 +185,7 @@ class _UpdateProfilePageState extends State<UpdateProfilePage> {
       }
 
       // Prepare Firestore updates (only changed fields)
-      final updates = <String, dynamic>{
-        'uid': u.uid,
-        'email': u.email,
-      };
+      final updates = <String, dynamic>{'uid': u.uid, 'email': u.email};
 
       if (newName != _initialName) {
         updates['displayName'] = newName;
@@ -261,7 +266,10 @@ class _UpdateProfilePageState extends State<UpdateProfilePage> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Update Profile', style: TextStyle(color: Colors.black)),
+        title: const Text(
+          'Update Profile',
+          style: TextStyle(color: Colors.black),
+        ),
         backgroundColor: Colors.white,
         iconTheme: const IconThemeData(color: Colors.black),
         elevation: 0,
@@ -347,7 +355,7 @@ class _UpdateProfilePageState extends State<UpdateProfilePage> {
 
               // Vehicle Type Dropdown
               DropdownButtonFormField<String>(
-                value: _selectedVehicleType,
+                initialValue: _selectedVehicleType,
                 decoration: InputDecoration(
                   labelText: 'Vehicle Type',
                   prefixIcon: const Icon(Icons.directions_car_outlined),
@@ -366,10 +374,12 @@ class _UpdateProfilePageState extends State<UpdateProfilePage> {
                   });
                 },
                 items: _vehicleTypes
-                    .map((value) => DropdownMenuItem<String>(
-                  value: value,
-                  child: Text(value),
-                ))
+                    .map(
+                      (value) => DropdownMenuItem<String>(
+                        value: value,
+                        child: Text(value),
+                      ),
+                    )
                     .toList(),
               ),
               const SizedBox(height: 32),
@@ -388,27 +398,28 @@ class _UpdateProfilePageState extends State<UpdateProfilePage> {
                 ),
                 child: _isSaving
                     ? const SizedBox(
-                  width: 20,
-                  height: 20,
-                  child:
-                  CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
-                )
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
                     : Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: const [
-                    Icon(Icons.save_outlined, size: 20),
-                    SizedBox(width: 8),
-                    Text('Save Changes', style: TextStyle(fontSize: 16)),
-                  ],
-                ),
+                        mainAxisSize: MainAxisSize.min,
+                        children: const [
+                          Icon(Icons.save_outlined, size: 20),
+                          SizedBox(width: 8),
+                          Text('Save Changes', style: TextStyle(fontSize: 16)),
+                        ],
+                      ),
               ),
               const SizedBox(height: 16),
               Text(
                 'Note: Birthday is saved as a readable string (birthday) and as Timestamp (birthdayTs) for querying.',
-                style: Theme.of(context)
-                    .textTheme
-                    .bodySmall
-                    ?.copyWith(color: Colors.grey[600]),
+                style: Theme.of(
+                  context,
+                ).textTheme.bodySmall?.copyWith(color: Colors.grey[600]),
                 textAlign: TextAlign.center,
               ),
             ],

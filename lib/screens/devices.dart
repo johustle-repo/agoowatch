@@ -1,8 +1,9 @@
+import '../data/weather_feed.dart';
 // lib/screens/devices.dart
 // Live device + sensor readouts (Realtime DB) with designed tiles & gauges.
 //
 // Reads:
-//   - /latest_weather_data
+//   - /devices/sensor-node-01/latest
 //   - /latest_gps_data
 //
 // UI:
@@ -12,7 +13,7 @@
 //
 // No extra packages required.
 
-import 'package:flood_nav/widgets/drawer-side.dart';
+import 'package:flood_nav/widgets/responsive_app_shell.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_database/firebase_database.dart';
 import 'package:flutter/services.dart';
@@ -27,27 +28,34 @@ class DevicesPage extends StatelessWidget {
   Widget build(BuildContext context) {
     // slightly smaller text to prevent overflow on compact phones
     return MediaQuery(
-      data: MediaQuery.of(context)
-          .copyWith(textScaler: const TextScaler.linear(0.92)),
-      child: Scaffold(
-        appBar: AppBar(
-          title: const Text(
-            'Device / Sensors',
-            style: TextStyle(color: Colors.white),
-          ),
-          backgroundColor: kNavy,
-          iconTheme: const IconThemeData(color: Colors.white),
-        ),
-        drawer: const FloodNavDrawer(),
-        body: ListView(
-          padding: const EdgeInsets.fromLTRB(12, 12, 12, 18),
-          children: const [
-            _WeatherCard(),
-            SizedBox(height: 12),
-            _GpsCard(),
-          ],
-        ),
+      data: MediaQuery.of(
+        context,
+      ).copyWith(textScaler: const TextScaler.linear(0.92)),
+      child: const ResponsiveAppShell(
+        title: 'Devices & sensors',
+        subtitle: 'Live environmental telemetry and GPS health',
+        currentRoute: '/devices',
+        maxContentWidth: 1180,
+        body: LayoutBuilder(builder: _DevicesLayout.build),
       ),
+    );
+  }
+}
+
+abstract final class _DevicesLayout {
+  static Widget build(BuildContext context, BoxConstraints constraints) {
+    if (constraints.maxWidth >= 820) {
+      return const Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(flex: 6, child: _WeatherCard()),
+          SizedBox(width: 18),
+          Expanded(flex: 4, child: _GpsCard()),
+        ],
+      );
+    }
+    return const Column(
+      children: [_WeatherCard(), SizedBox(height: 16), _GpsCard()],
     );
   }
 }
@@ -58,13 +66,13 @@ class _WeatherCard extends StatelessWidget {
   const _WeatherCard();
 
   Stream<_Wx?> get _stream => FirebaseDatabase.instance
-      .ref('latest_weather_data')
+      .ref(StationPaths.latest)
       .onValue
       .map(
         (e) => e.snapshot.value is Map
-        ? _Wx.fromMap(e.snapshot.value as Map)
-        : null,
-  );
+            ? _Wx.fromMap(e.snapshot.value as Map)
+            : null,
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -84,6 +92,14 @@ class _WeatherCard extends StatelessWidget {
           );
         }
 
+        if (snap.hasError) {
+          return const _CardShell(
+            title: 'Weather (latest)',
+            child: _EmptyRow(
+              'Unable to read sensor data. Check database access.',
+            ),
+          );
+        }
         final wx = snap.data;
         if (wx == null) {
           return const _CardShell(
@@ -109,8 +125,18 @@ class _WeatherCard extends StatelessWidget {
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  _Chip(text: wx.floodStatus, color: floodBadge.color),
-                  _Chip(text: wx.rainStatus, color: rainBadge.color),
+                  _Chip(
+                    text: wx.floodStatus.trim().isEmpty
+                        ? 'Flood: not reported'
+                        : wx.floodStatus,
+                    color: floodBadge.color,
+                  ),
+                  _Chip(
+                    text: wx.rainStatus.trim().isEmpty
+                        ? 'Rain: not reported'
+                        : wx.rainStatus,
+                    color: rainBadge.color,
+                  ),
                 ],
               ),
               const SizedBox(height: 12),
@@ -202,9 +228,9 @@ class _GpsCard extends StatelessWidget {
       .onValue
       .map(
         (e) => e.snapshot.value is Map
-        ? _Gps.fromMap(e.snapshot.value as Map)
-        : null,
-  );
+            ? _Gps.fromMap(e.snapshot.value as Map)
+            : null,
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -249,13 +275,13 @@ class _GpsCard extends StatelessWidget {
                     icon: Icons.my_location_rounded,
                     label: 'Latitude',
                     value: g.lat.toStringAsFixed(6),
-                    onCopy: () => _copy('${g.lat.toStringAsFixed(6)}'),
+                    onCopy: () => _copy(g.lat.toStringAsFixed(6)),
                   ),
                   _CoordChip(
                     icon: Icons.my_location_outlined,
                     label: 'Longitude',
                     value: g.lng.toStringAsFixed(6),
-                    onCopy: () => _copy('${g.lng.toStringAsFixed(6)}'),
+                    onCopy: () => _copy(g.lng.toStringAsFixed(6)),
                   ),
                   _MetaChip(
                     icon: Icons.height_rounded,
@@ -653,25 +679,15 @@ class _Wx {
   }
 
   static _Wx fromMap(Map data) {
-    DateTime? ts;
-    final raw = data['timestamp'];
-    if (raw is int) {
-      ts = DateTime.fromMillisecondsSinceEpoch(raw);
-    } else if (raw is String) {
-      final norm = raw.contains('T') ? raw : raw.replaceFirst(' ', 'T');
-      ts = DateTime.tryParse(norm);
-    }
-    double? d(dynamic v) =>
-        v == null ? null : (v is num ? v.toDouble() : double.tryParse('$v'));
-
+    final reading = WeatherReading.fromMap(Map<Object?, Object?>.from(data));
     return _Wx(
-      floodStatus: (data['floodStatus'] ?? 'SAFE').toString(),
-      rainStatus: (data['rainStatus'] ?? '—').toString(),
-      temperature: d(data['temperature']),
-      humidity: d(data['humidity']),
-      windSpeed: d(data['windSpeed']),
-      windDirection: data['windDirection']?.toString(),
-      timestamp: ts,
+      floodStatus: reading.floodStatus,
+      rainStatus: reading.rainStatus,
+      temperature: reading.temperature,
+      humidity: reading.humidity,
+      windSpeed: reading.windSpeed,
+      windDirection: reading.windDirection,
+      timestamp: reading.timestamp?.add(const Duration(hours: 8)),
     );
   }
 }
@@ -682,13 +698,7 @@ class _Gps {
   final int? sats;
   final DateTime? ts;
 
-  _Gps({
-    required this.lat,
-    required this.lng,
-    this.alt,
-    this.sats,
-    this.ts,
-  });
+  _Gps({required this.lat, required this.lng, this.alt, this.sats, this.ts});
 
   String get prettyTime {
     final t = ts;
@@ -708,8 +718,7 @@ class _Gps {
     if (rawTs is int) {
       ts = DateTime.fromMillisecondsSinceEpoch(rawTs);
     } else if (rawTs is String) {
-      final norm =
-      rawTs.contains('T') ? rawTs : rawTs.replaceFirst(' ', 'T');
+      final norm = rawTs.contains('T') ? rawTs : rawTs.replaceFirst(' ', 'T');
       ts = DateTime.tryParse(norm);
     }
 
@@ -765,10 +774,24 @@ class _StatusBadge {
         icon: Icons.warning_amber_rounded,
       );
     }
+    if ([
+      'NO FLOOD',
+      'SAFE',
+      'NORMAL',
+      'GREEN',
+      'OPEN',
+      'PASSABLE',
+    ].contains(u.trim())) {
+      return const _StatusBadge(
+        label: 'PASSABLE',
+        color: Colors.green,
+        icon: Icons.check_circle_outline,
+      );
+    }
     return const _StatusBadge(
-      label: 'PASSABLE',
-      color: Colors.green,
-      icon: Icons.check_circle_outline,
+      label: 'UNKNOWN',
+      color: Colors.blueGrey,
+      icon: Icons.help_outline,
     );
   }
 }

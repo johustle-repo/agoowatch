@@ -9,22 +9,25 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:flood_nav/main.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+
+class _SignedOutAuth extends Fake implements FirebaseAuth {
+  @override
+  Stream<User?> authStateChanges() => const Stream.empty();
+}
 
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget(const FloodNavApp());
+  testWidgets('FloodNav launches with its branded loading experience', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(FloodNavApp(auth: _SignedOutAuth()));
 
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
+    expect(find.byType(FloodNavApp), findsOneWidget);
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(find.textContaining('Flood Monitoring'), findsOneWidget);
 
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
-    await tester.pump();
-
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+    // Remove the splash before its navigation callback, then let the timer end.
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 1201));
   });
 }

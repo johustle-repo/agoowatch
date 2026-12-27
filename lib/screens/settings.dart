@@ -9,7 +9,7 @@ import 'package:flood_nav/screens/update-profile.dart';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:flood_nav/widgets/drawer-side.dart';
+import 'package:flood_nav/widgets/responsive_app_shell.dart';
 
 const kNavy = Color(0xFF0D1D50);
 
@@ -35,7 +35,9 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void initState() {
     super.initState();
-    _nameController = TextEditingController(text: _currentUser?.displayName ?? '');
+    _nameController = TextEditingController(
+      text: _currentUser?.displayName ?? '',
+    );
     _load();
   }
 
@@ -51,9 +53,9 @@ class _SettingsPageState extends State<SettingsPage> {
     await SettingsRepo.reset();
     await _load();
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Settings reset to defaults')),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('Settings reset to defaults')));
   }
 
   Future<void> _showUpdateProfileDialog() async {
@@ -100,20 +102,22 @@ class _SettingsPageState extends State<SettingsPage> {
                   onPressed: isSaveDisabled
                       ? null // Disable button if name is empty
                       : () async {
-                    await _currentUser?.updateDisplayName(_nameController.text.trim());
-                    // Refresh user to get the latest data
-                    await _currentUser?.reload();
-                    // Re-assign the user instance to ensure it's the freshest copy
-                    _currentUser = FirebaseAuth.instance.currentUser;
+                          await _currentUser?.updateDisplayName(
+                            _nameController.text.trim(),
+                          );
+                          // Refresh user to get the latest data
+                          await _currentUser?.reload();
+                          // Re-assign the user instance to ensure it's the freshest copy
+                          _currentUser = FirebaseAuth.instance.currentUser;
 
-                    // Update the main screen's UI
-                    setState(() {});
+                          // Update the main screen's UI
+                          setState(() {});
 
-                    if (mounted) {
-                      Navigator.of(context).pop();
-                      _toast('Profile updated successfully');
-                    }
-                  },
+                          if (mounted) {
+                            Navigator.of(context).pop();
+                            _toast('Profile updated successfully');
+                          }
+                        },
                   child: const Text('Save'),
                 ),
               ],
@@ -133,110 +137,137 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   Widget build(BuildContext context) {
     return MediaQuery(
-      data: MediaQuery.of(context).copyWith(textScaler: const TextScaler.linear(0.94)),
-      child: Scaffold(
-        appBar: AppBar(
-          title: const Text('Settings', style: TextStyle(color: Colors.white)),
-          backgroundColor: kNavy,
-          iconTheme: const IconThemeData(color: Colors.white),
-          actions: [
-            IconButton(
-              tooltip: 'Reset to defaults',
-              onPressed: _loading ? null : _reset,
-              icon: const Icon(Icons.restore_rounded),
-            ),
-          ],
-        ),
-        drawer: const FloodNavDrawer(),
+      data: MediaQuery.of(
+        context,
+      ).copyWith(textScaler: const TextScaler.linear(0.94)),
+      child: ResponsiveAppShell(
+        title: 'Settings',
+        subtitle: 'Manage your profile and route-safety preferences',
+        currentRoute: '/settings',
+        maxContentWidth: 1040,
+        actions: [
+          IconButton(
+            tooltip: 'Reset to defaults',
+            onPressed: _loading ? null : _reset,
+            icon: const Icon(Icons.restore_rounded),
+          ),
+        ],
         body: _loading
             ? const Center(child: CircularProgressIndicator())
-            : ListView(
-          padding: const EdgeInsets.fromLTRB(12, 12, 12, 22),
-          children: [
-            _Section(
-              title: 'Account',
-              children: [
-                ListTile(
-                  leading: const Icon(Icons.email_outlined),
-                  title: const Text('Email'),
-                  subtitle: Text(_currentUser?.email ?? 'Not signed in'),
-                ),
-                ListTile(
-                  leading: const Icon(Icons.badge_outlined),
-                  title: const Text('Display Name'),
-                  subtitle: Text(_currentUser?.displayName?.isNotEmpty == true
-                      ? _currentUser!.displayName!
-                      : 'Not set'),
-                ),
-                ListTile(
-                  leading: const Icon(Icons.edit_outlined),
-                  title: const Text('Update Profile'),
-                  trailing: const Icon(Icons.chevron_right),
-                    onTap: ()=> Navigator.push(context, MaterialPageRoute(builder: (_) => const UpdateProfilePage()))
-                ),
-                const Divider(height: 1),
-                ListTile(
-                  leading: Icon(Icons.logout_rounded, color: Colors.red.shade700),
-                  title: Text('Sign out', style: TextStyle(color: Colors.red.shade700)),
-                  onTap: () async {
-                    await FirebaseAuth.instance.signOut();
-                    if (mounted) {
-                      Navigator.pushAndRemoveUntil(
+            : LayoutBuilder(
+                builder: (context, constraints) {
+                  final account = _Section(
+                    title: 'Account',
+                    children: [
+                      ListTile(
+                        leading: const Icon(Icons.email_outlined),
+                        title: const Text('Email'),
+                        subtitle: Text(_currentUser?.email ?? 'Not signed in'),
+                      ),
+                      ListTile(
+                        leading: const Icon(Icons.badge_outlined),
+                        title: const Text('Display Name'),
+                        subtitle: Text(
+                          _currentUser?.displayName?.isNotEmpty == true
+                              ? _currentUser!.displayName!
+                              : 'Not set',
+                        ),
+                      ),
+                      ListTile(
+                        leading: const Icon(Icons.edit_outlined),
+                        title: const Text('Update Profile'),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () => Navigator.push(
                           context,
-                          MaterialPageRoute(builder: (context) => const AuthGate()),
-                              (route) => false);
-                    }
-                  },
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            _Section(
-              title: 'Map Settings',
-              children: [
-                SwitchListTile(
-                  value: _autoReroute,
-                  onChanged: (v) async {
-                    setState(() => _autoReroute = v);
-                    await SettingsRepo.setAutoReroute(v);
-                    _toast('Auto-reroute ${v ? "enabled" : "disabled"}');
-                  },
-                  title: const Text('Auto-reroute on hazard'),
-                  subtitle: const Text('Automatically find a new path if your route is blocked.'),
-                ),
-                ListTile(
-                  title: const Text('Hazard avoidance radius'),
-                  subtitle: Text('${_hazardRadius.toStringAsFixed(0)} m'),
-                ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: Slider(
-                    value: _hazardRadius,
-                    min: 100,
-                    max: 300,
-                    divisions: 20,
-                    label: '${_hazardRadius.round()} m',
-                    onChanged: (v) => setState(() => _hazardRadius = v),
-                    onChangeEnd: (v) async {
-                      await SettingsRepo.setHazardRadius(v);
-                      _toast('Hazard radius set to ${v.round()} m');
-                    },
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ),
+                          MaterialPageRoute(
+                            builder: (_) => const UpdateProfilePage(),
+                          ),
+                        ),
+                      ),
+                      const Divider(height: 1),
+                      ListTile(
+                        leading: Icon(
+                          Icons.logout_rounded,
+                          color: Colors.red.shade700,
+                        ),
+                        title: Text(
+                          'Sign out',
+                          style: TextStyle(color: Colors.red.shade700),
+                        ),
+                        onTap: _signOut,
+                      ),
+                    ],
+                  );
+                  final map = _Section(
+                    title: 'Map Settings',
+                    children: [
+                      SwitchListTile(
+                        value: _autoReroute,
+                        onChanged: (v) async {
+                          setState(() => _autoReroute = v);
+                          await SettingsRepo.setAutoReroute(v);
+                          _toast('Auto-reroute ${v ? "enabled" : "disabled"}');
+                        },
+                        title: const Text('Auto-reroute on hazard'),
+                        subtitle: const Text(
+                          'Automatically find a new path if your route is blocked.',
+                        ),
+                      ),
+                      ListTile(
+                        title: const Text('Hazard avoidance radius'),
+                        subtitle: Text('${_hazardRadius.toStringAsFixed(0)} m'),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        child: Slider(
+                          value: _hazardRadius,
+                          min: 100,
+                          max: 300,
+                          divisions: 20,
+                          label: '${_hazardRadius.round()} m',
+                          onChanged: (v) => setState(() => _hazardRadius = v),
+                          onChangeEnd: (v) async {
+                            await SettingsRepo.setHazardRadius(v);
+                            _toast('Hazard radius set to ${v.round()} m');
+                          },
+                        ),
+                      ),
+                    ],
+                  );
+                  if (constraints.maxWidth >= 760) {
+                    return Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(child: account),
+                        const SizedBox(width: 18),
+                        Expanded(child: map),
+                      ],
+                    );
+                  }
+                  return Column(
+                    children: [account, const SizedBox(height: 16), map],
+                  );
+                },
+              ),
       ),
+    );
+  }
+
+  Future<void> _signOut() async {
+    await FirebaseAuth.instance.signOut();
+    if (!mounted) return;
+    Navigator.pushAndRemoveUntil(
+      context,
+      MaterialPageRoute(builder: (_) => const AuthGate()),
+      (_) => false,
     );
   }
 
   void _toast(String msg) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      content: Text(msg),
-      duration: const Duration(seconds: 2),
-    ));
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(msg), duration: const Duration(seconds: 2)),
+    );
   }
 }
 
@@ -274,7 +305,6 @@ class _Section extends StatelessWidget {
   }
 }
 
-
 /* ---------- Settings repository (SharedPreferences) ---------- */
 
 class SettingsRepo {
@@ -288,11 +318,15 @@ class SettingsRepo {
 
   static Future<SharedPreferences> _p() => SharedPreferences.getInstance();
 
-  static Future<bool> getAutoReroute() async => (await _p()).getBool(_kAutoReroute) ?? defaultAutoReroute;
-  static Future<void> setAutoReroute(bool v) async => (await _p()).setBool(_kAutoReroute, v);
+  static Future<bool> getAutoReroute() async =>
+      (await _p()).getBool(_kAutoReroute) ?? defaultAutoReroute;
+  static Future<void> setAutoReroute(bool v) async =>
+      (await _p()).setBool(_kAutoReroute, v);
 
-  static Future<double> getHazardRadius() async => (await _p()).getDouble(_kHazardRadius) ?? defaultHazardRadiusM;
-  static Future<void> setHazardRadius(double v) async => (await _p()).setDouble(_kHazardRadius, v);
+  static Future<double> getHazardRadius() async =>
+      (await _p()).getDouble(_kHazardRadius) ?? defaultHazardRadiusM;
+  static Future<void> setHazardRadius(double v) async =>
+      (await _p()).setDouble(_kHazardRadius, v);
 
   static Future<void> reset() async {
     final p = await _p();
